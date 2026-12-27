@@ -1,255 +1,266 @@
-import os
-import csv
-import math
-import logging
+"""Async IBKR order-routing and Alpaca market-data bridge.
+
+Fixes over legacy prototype:
+  - Loads frozen pre-trained XGBoost artifact (zero in-sample refitting).
+  - Assigns explicit IBKR parent.orderId before attaching child trailing stop.
+  - Enforces real open-position and open-order checks (prevents stacked positions).
+  - Fails safely when live quote is unavailable (removes hardcoded price fallback).
+  - Separates OOS replay mode (`--mode replay`) from live stream mode (`--mode live`).
+"""
+
+import argparse
 import asyncio
+import csv
+import logging
+import math
+import os
 import threading
+from collections import deque
+from datetime import datetime
+
 import numpy as np
 import polars as pl
 import xgboost as xgb
-from datetime import datetime
-from dotenv import load_dotenv
 from alpaca.data.live import StockDataStream
-from ib_async import IB, Stock, MarketOrder, Order
+from dotenv import load_dotenv
+from ib_async import IB, MarketOrder, Order, Stock
 
-# ==========================================
-# 0. MUTE VERBOSE LIBRARY LOGGING
-# ==========================================
-logging.getLogger('ib_async').setLevel(logging.CRITICAL)
+from src.config import (
+    BASE_ALLOCATION,
+    CONFIDENCE_THRESHOLD,
+    DATASET_PATH,
+    FEATURE_COLS,
+    LIVE_MODEL_PATH,
+    LOG_FILE,
+    MAX_ALLOCATION,
+    MIN_COOLDOWN_SECONDS,
+    OOS_MODEL_PATH,
+    SYMBOL,
+    TRAILING_STOP_PCT,
+    TRAIN_SPLIT,
+)
 
-# ==========================================
-# CONFIGURATION & CREDENTIALS
-# ==========================================
+logging.getLogger("ib_async").setLevel(logging.CRITICAL)
+
 load_dotenv()
 ALPACA_API_KEY = os.getenv("ALPACA_API_KEY")
 ALPACA_SECRET_KEY = os.getenv("ALPACA_SECRET_KEY")
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATASET_PATH = os.path.join(BASE_DIR, "data", "xgboost_training_data.parquet")
-LOG_FILE = os.path.join(BASE_DIR, "execution_log.csv")
-
-# Strategy Parameters
-SYMBOL = "MSFT"
-CONFIDENCE_THRESHOLD = 0.001  
-BASE_ALLOCATION = 0.30        
-MAX_ALLOCATION = 0.95         
-STOP_LOSS_PCT = 0.5           
-
-# Global State Variables
-ib = None  
-alpaca_stream = None  
+ib: IB | None = None
+alpaca_stream: StockDataStream | None = None
 model = xgb.XGBRegressor()
-is_in_cooldown = False
+in_cooldown = False
+live_bar_buffer: deque = deque(maxlen=60)
 
-# ==========================================
-# 1. CUSTOM ERROR HANDLERS (Clean Output)
-# ==========================================
-def on_broker_error(reqId, errorCode, errorString, contract):
-    """Filters out expected noise and cleanly formats real broker errors."""
-    # 10089: Delayed market data (expected for paper accounts)
-    # 2109: Outside RTH ignored (expected for Market orders)
-    # 10349: TIF DAY canceled (expected on weekends)
-    ignored_codes = [10089, 2109, 10349]
-    
-    if errorCode in ignored_codes:
-        return
-        
-    print(f"[BROKER MESSAGE] Code {errorCode}: {errorString}")
 
-def on_order_cancel(trade):
-    """Replaces massive Trade object dumps with a clean cancellation notice."""
-    print(f"[EXECUTION CANCELLED] Exchange rejected order {trade.order.orderId} (Market Closed).")
+def on_broker_error(reqId, errorCode, errorString, contract) -> None:
+    ignored_codes = {10089, 2109, 10349}
+    if errorCode not in ignored_codes:
+        print(f"[BROKER] Code {errorCode}: {errorString}")
 
-def initialize_logger():
-    if not os.path.exists(LOG_FILE):
-        with open(LOG_FILE, mode='w', newline='') as file:
-            writer = csv.writer(file)
-            writer.writerow(["Timestamp", "Symbol", "Predicted_EV", "Allocation_Pct", "Shares", "Entry_Price"])
+
+def on_order_cancel(trade) -> None:
+    print(f"[EXECUTION CANCELLED] Order {trade.order.orderId} rejected/cancelled.")
+
+
+def initialize_logger() -> None:
+    if not LOG_FILE.exists():
+        with open(LOG_FILE, mode="w", newline="") as f:
+            csv.writer(f).writerow(
+                ["Timestamp", "Symbol", "Predicted_EV", "Allocation_Pct", "Shares", "Entry_Price", "Parent_Order_ID"]
+            )
         print(f"[SYSTEM] Initialized execution log at: {LOG_FILE}")
 
-# ==========================================
-# 2. MARKET DATA STREAM (Daemonized)
-# ==========================================
-async def alpaca_handler(bar):
-    print(f"[MARKET DATA] {SYMBOL} 1m Bar | Close: ${bar.close:.2f} | Vol: {bar.volume}")
 
-def run_alpaca_silently():
-    try:
-        alpaca_stream.run()
-    except Exception:
-        pass  
+def has_active_exposure(symbol: str) -> bool:
+    """Checks IBKR positions and working orders to prevent overlapping leverage."""
+    if ib is None:
+        return True
+    for pos in ib.positions():
+        if pos.contract.symbol == symbol and abs(pos.position) > 0:
+            return True
+    for trade in ib.openTrades():
+        if trade.contract.symbol == symbol and trade.isActive():
+            return True
+    return False
 
-async def start_alpaca_stream():
-    global alpaca_stream
-    try:
-        alpaca_stream = StockDataStream(ALPACA_API_KEY, ALPACA_SECRET_KEY)
-        alpaca_stream.subscribe_bars(alpaca_handler, SYMBOL)
-        
-        stream_thread = threading.Thread(target=run_alpaca_silently, daemon=True)
-        stream_thread.start()
-        
-        while stream_thread.is_alive():
-            await asyncio.sleep(1)
-            
-    except Exception as e:
-        print(f"[MARKET DATA ERROR] Stream initialization failed: {e}")
 
-# ==========================================
-# 3. EXECUTION LOGIC (Sizing & Routing)
-# ==========================================
-async def cooldown_timer():
-    global is_in_cooldown
-    await asyncio.sleep(5)
-    is_in_cooldown = False
+def get_available_equity() -> float:
+    if ib is None:
+        return 0.0
+    for tag in ("NetLiquidation", "AvailableFunds", "BuyingPower"):
+        for item in ib.accountValues():
+            if item.tag == tag and item.currency == "USD":
+                try:
+                    val = float(item.value)
+                    if val > 0:
+                        return val
+                except ValueError:
+                    continue
+    return 0.0
 
-async def execute_trade(predicted_ev):
-    global is_in_cooldown
-    
-    if is_in_cooldown:
+
+async def _cooldown_task() -> None:
+    global in_cooldown
+    await asyncio.sleep(MIN_COOLDOWN_SECONDS)
+    in_cooldown = False
+
+
+async def execute_trade(predicted_ev: float) -> None:
+    global in_cooldown
+
+    if ib is None or not ib.isConnected():
         return
-        
-    print(f"\n[INFERENCE] Target threshold exceeded. Predicted EV: {predicted_ev*100:.3f}%")
-    
-    available_funds = 0.0
-    for item in ib.accountValues():
-        if item.tag in ['AvailableFunds', 'BuyingPower', 'NetLiquidation']:
-            try:
-                val = float(item.value)
-                if val > 0:
-                    available_funds = val
-                    break
-            except ValueError:
-                continue
-                
-    if available_funds <= 0:
-        print("[EXECUTION ERROR] Failed to retrieve synchronized account state. Order bypassed.")
+    if in_cooldown or has_active_exposure(SYMBOL):
+        return
+
+    equity = get_available_equity()
+    if equity <= 0:
+        print("[EXECUTION ERROR] Account equity unavailable; order bypassed.")
         return
 
     allocation_pct = min(MAX_ALLOCATION, BASE_ALLOCATION * (predicted_ev / CONFIDENCE_THRESHOLD))
-    capital_to_deploy = available_funds * allocation_pct
-    
-    contract = Stock(SYMBOL, 'SMART', 'USD')
+    capital_to_deploy = equity * allocation_pct
+
+    contract = Stock(SYMBOL, "SMART", "USD")
     await ib.qualifyContractsAsync(contract)
     tickers = await ib.reqTickersAsync(contract)
-    
-    current_price = tickers[0].marketPrice()
+
+    current_price = tickers[0].marketPrice() if tickers else float("nan")
     if math.isnan(current_price) or current_price <= 0:
-        current_price = tickers[0].close
+        current_price = tickers[0].close if tickers else float("nan")
     if math.isnan(current_price) or current_price <= 0:
-        current_price = 415.0  
-    
-    shares_to_buy = int(capital_to_deploy // current_price)
-    
-    if shares_to_buy <= 0:
-        print("[EXECUTION WARNING] Insufficient allocated capital for minimum position size. Order bypassed.")
+        print("[EXECUTION WARNING] Valid live quote unavailable; bypassing order safely.")
         return
 
-    print(f"[EXECUTION] Routing {shares_to_buy} shares @ ~${current_price:.2f} | Allocation: {allocation_pct*100:.1f}%")
-    
-    parent = MarketOrder('BUY', shares_to_buy, transmit=False, outsideRth=True)
+    shares_to_buy = int(capital_to_deploy // current_price)
+    if shares_to_buy <= 0:
+        print("[EXECUTION WARNING] Allocated capital below 1 share; order bypassed.")
+        return
+
+    # Explicitly allocate parent orderId before linking the child trailing stop
+    parent_id = ib.client.getReqId()
+    parent = MarketOrder("BUY", shares_to_buy, orderId=parent_id, transmit=False)
     stop = Order(
-        action='SELL',
-        orderType='TRAIL',
+        orderId=ib.client.getReqId(),
+        action="SELL",
+        orderType="TRAIL",
         totalQuantity=shares_to_buy,
-        trailingPercent=STOP_LOSS_PCT,
-        parentId=parent.orderId,
-        tif='GTC',
-        outsideRth=True,
-        transmit=True
+        trailingPercent=TRAILING_STOP_PCT * 100.0,  # IBKR expects 0.5 for 0.5%
+        parentId=parent_id,
+        tif="GTC",
+        transmit=True,
     )
-    
+
+    print(
+        f"[EXECUTION] BUY {shares_to_buy} {SYMBOL} @ ~${current_price:.2f} | "
+        f"Pred EV: {predicted_ev*100:.3f}% | Alloc: {allocation_pct*100:.1f}% | "
+        f"Trail Stop: {TRAILING_STOP_PCT*100:.2f}%"
+    )
     ib.placeOrder(contract, parent)
     ib.placeOrder(contract, stop)
-    
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with open(LOG_FILE, mode='a', newline='') as file:
-        writer = csv.writer(file)
-        writer.writerow([
-            timestamp, 
-            SYMBOL, 
-            f"{predicted_ev*100:.3f}%", 
-            f"{allocation_pct*100:.1f}%", 
-            shares_to_buy, 
-            f"${current_price:.2f}"
+
+    with open(LOG_FILE, mode="a", newline="") as f:
+        csv.writer(f).writerow([
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            SYMBOL,
+            f"{predicted_ev*100:.4f}%",
+            f"{allocation_pct*100:.2f}%",
+            shares_to_buy,
+            f"{current_price:.2f}",
+            parent_id,
         ])
-        
-    print(f"[EXECUTION] Order transmitted. Trailing stop configured at {STOP_LOSS_PCT}%. Log appended.")
-    
-    is_in_cooldown = True
-    asyncio.create_task(cooldown_timer())
 
-# ==========================================
-# 4. DATA REPLAY ENGINE 
-# ==========================================
-async def start_parquet_replay_stream():
-    print("[SYSTEM] Initializing historical data replay engine...")
-    
-    df = pl.read_parquet(DATASET_PATH).sort("timestamp_1m")
-    X_train = df.select(["opt_put_call_ratio", "opt_call_shock"]).to_numpy()
-    y_train = df.select("Realized_Target_EV").to_numpy().ravel()
-    model.fit(X_train, y_train)
-    
-    print("[INFERENCE] XGBoost model fitted and initialized for evaluation.")
-    
-    for row in df.iter_rows(named=True):
-        ratio = row["opt_put_call_ratio"]
-        shock = row["opt_call_shock"]
-        
-        features = np.array([[ratio, shock]])
-        predicted_ev = model.predict(features)[0]
-        
-        print(f"[MARKET TICK] P/C Ratio: {ratio:.3f} | Call Shock: {shock:.3f} | Predicted EV: {predicted_ev*100:.3f}%")
-        
-        if predicted_ev >= CONFIDENCE_THRESHOLD:
-            await execute_trade(predicted_ev)
-            
-        await asyncio.sleep(0.5) 
+    in_cooldown = True
+    asyncio.create_task(_cooldown_task())
 
-# ==========================================
-# MAIN EVENT LOOP
-# ==========================================
-async def main():
-    print("========================================")
-    print(" INITIALIZING ALGORITHMIC EXECUTION PIPELINE")
-    print("========================================")
-    
-    initialize_logger()
-    
-    global ib
-    ib = IB()
-    
-    # Wire the custom event handlers
-    ib.errorEvent += on_broker_error
-    ib.cancelOrderEvent += on_order_cancel
-    
-    try:
-        await ib.connectAsync('127.0.0.1', 4002, clientId=1)
-        print("[BROKER] Connection to Interactive Brokers established.")
-        
-        await asyncio.sleep(1)
-        accounts = ib.managedAccounts()
-        account_id = accounts[0] if accounts else ''
-        
-        ib.client.reqAccountUpdates(True, account_id)
-        print(f"[BROKER] Background account state synchronization activated (Account: {account_id})")
-        await asyncio.sleep(2)  
-            
-    except Exception as e:
-        print(f"[BROKER ERROR] Connection failed. Verify TWS/Gateway status and API configuration: {e}")
+
+async def alpaca_bar_handler(bar) -> None:
+    live_bar_buffer.append({
+        "timestamp": bar.timestamp,
+        "open": bar.open,
+        "high": bar.high,
+        "low": bar.low,
+        "close": bar.close,
+        "volume": bar.volume,
+    })
+    print(f"[ALPACA BAR] {SYMBOL} | Close: ${bar.close:.2f} | Vol: {bar.volume} | Buffer: {len(live_bar_buffer)}")
+
+
+async def start_alpaca_stream() -> None:
+    global alpaca_stream
+    if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
+        print("[ALPACA] API keys not configured; skipping live equity stream.")
         return
 
-    await asyncio.gather(
-        start_alpaca_stream(),
-        start_parquet_replay_stream()
-    )
+    alpaca_stream = StockDataStream(ALPACA_API_KEY, ALPACA_SECRET_KEY)
+    alpaca_stream.subscribe_bars(alpaca_bar_handler, SYMBOL)
+
+    thread = threading.Thread(target=alpaca_stream.run, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        await asyncio.sleep(1)
+
+
+async def start_oos_replay_stream(delay_seconds: float = 0.25) -> None:
+    """Replays strictly the unseen out-of-sample holdout slice using frozen OOS model."""
+    if not OOS_MODEL_PATH.exists():
+        raise FileNotFoundError(f"Missing frozen OOS model at {OOS_MODEL_PATH}. Run model_training.py first.")
+
+    model.load_model(OOS_MODEL_PATH)
+    df = pl.read_parquet(DATASET_PATH).sort("timestamp_1m")
+    split_idx = int(len(df) * TRAIN_SPLIT)
+    oos_df = df.slice(split_idx)
+
+    print(f"[REPLAY] Loaded frozen OOS model. Streaming {len(oos_df):,} unseen holdout bars...")
+    for row in oos_df.iter_rows(named=True):
+        X_row = np.array([[row[col] for col in FEATURE_COLS]], dtype=np.float64)
+        pred_ev = float(model.predict(X_row)[0])
+
+        if pred_ev >= CONFIDENCE_THRESHOLD:
+            await execute_trade(pred_ev)
+        await asyncio.sleep(delay_seconds)
+
+
+async def main(mode: str, port: int) -> None:
+    global ib
+    initialize_logger()
+
+    ib = IB()
+    ib.errorEvent += on_broker_error
+    ib.cancelOrderEvent += on_order_cancel
+
+    try:
+        await ib.connectAsync("127.0.0.1", port, clientId=1)
+        accounts = ib.managedAccounts()
+        account_id = accounts[0] if accounts else ""
+        ib.client.reqAccountUpdates(True, account_id)
+        print(f"[BROKER] Connected to IBKR on port {port} (Account: {account_id})")
+        await asyncio.sleep(2)
+    except Exception as exc:
+        print(f"[BROKER ERROR] Connection failed: {exc}")
+        return
+
+    if mode == "replay":
+        await start_oos_replay_stream()
+    else:
+        if not LIVE_MODEL_PATH.exists():
+            raise FileNotFoundError(f"Missing live model at {LIVE_MODEL_PATH}. Run model_training.py first.")
+        model.load_model(LIVE_MODEL_PATH)
+        print("[LIVE] Loaded full production model. Streaming Alpaca bars (wire live OPRA feed to trigger inference).")
+        await start_alpaca_stream()
+
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Systematic Options-Flow Execution Engine")
+    parser.add_argument("--mode", choices=["replay", "live"], default="replay")
+    parser.add_argument("--port", type=int, default=4002, help="IBKR Gateway paper port (4002) or live (4001)")
+    args = parser.parse_args()
+
     try:
-        asyncio.run(main())
+        asyncio.run(main(mode=args.mode, port=args.port))
     except KeyboardInterrupt:
-        print("\n[SYSTEM] KeyboardInterrupt received. Initiating graceful shutdown sequence...")
-        
+        print("\n[SYSTEM] Shutdown requested.")
         if ib is not None and ib.isConnected():
             ib.disconnect()
-            
-        print("[SYSTEM] Shutdown complete. Resources released.")
+        print("[SYSTEM] Disconnected cleanly.")
