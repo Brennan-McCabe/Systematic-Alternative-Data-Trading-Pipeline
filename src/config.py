@@ -32,7 +32,7 @@ REGIMES = [
     {"start": "2022-10-10", "end": "2022-10-15", "label": "bear_grind"},
     {"start": "2023-08-14", "end": "2023-08-19", "label": "flat_baseline"},
     {"start": "2024-01-22", "end": "2024-01-27", "label": "bull_meltup"},
-    {"start": "2024-08-01", "end": "2024-08-07", "label": "macro_shock"},
+    {"start": "2026-07-31", "end": "2026-08-06", "label": "macro_shock"},
 ]
 
 # ==========================================
