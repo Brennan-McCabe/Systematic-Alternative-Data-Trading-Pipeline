@@ -1,79 +1,138 @@
+"""Purged walk-forward cross-validation comparing XGBoost against Ridge and
+zero-prediction baselines, saving leak-free OOS and full live model artifacts.
+"""
+
+from typing import List, Tuple
+
+import numpy as np
 import polars as pl
 import xgboost as xgb
-import numpy as np
-from sklearn.model_selection import TimeSeriesSplit
-from sklearn.metrics import mean_absolute_error
-import warnings
+from scipy.stats import spearmanr
+from sklearn.linear_model import Ridge
+from sklearn.metrics import mean_absolute_error, root_mean_squared_error
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
-warnings.filterwarnings('ignore')
+from src.config import (
+    CV_SPLITS,
+    DATASET_PATH,
+    FEATURE_COLS,
+    LIVE_MODEL_PATH,
+    OOS_MODEL_PATH,
+    PURGE_BARS,
+    TARGET_COL,
+    TRAIN_SPLIT,
+    XGB_PARAMS,
+)
 
-def train_momentum_model():
-    print("Loading high-frequency dataset...")
-    try:
-        df = pl.read_parquet("xgboost_training_data.parquet")
-    except FileNotFoundError:
-        print("Dataset missing. Run options_pipeline.py first.")
-        return
-    
-    # 1. Enforce strict chronological sorting to prevent look-ahead bias
-    df = df.sort("timestamp_1m")
-    
-    # 2. Isolate Features (X) and Target (y)
-    features = ["opt_put_call_ratio", "opt_call_shock"]
-    X = df.select(features).to_numpy()
-    y = df.select("Realized_Target_EV").to_numpy().ravel()
-    
-    print("\n--- Starting Walk-Forward Optimization ---")
-    
-    # 3. 5-Fold TimeSeriesSplit
-    # This ensures the model only ever trains on the past to predict the future.
-    tscv = TimeSeriesSplit(n_splits=5)
-    
-    fold = 1
-    out_of_sample_maes = []
-    
-    for train_index, test_index in tscv.split(X):
-        X_train, X_test = X[train_index], X[test_index]
-        y_train, y_test = y[train_index], y[test_index]
-        
-        # Instantiate the regressor. Keeping max_depth shallow (3) prevents over-fitting to noise.
-        model = xgb.XGBRegressor(
-            n_estimators=100,
-            learning_rate=0.05,
-            max_depth=3,
-            objective="reg:squarederror"
-        )
-        
-        # Train on the expanding window
-        model.fit(X_train, y_train, verbose=False)
-        
-        # Evaluate on the unseen "future" fold
-        preds = model.predict(X_test)
-        mae = mean_absolute_error(y_test, preds)
-        out_of_sample_maes.append(mae)
-        
-        print(f"Fold {fold} | Out-of-Sample MAE: {mae * 100:.3f}%")
-        fold += 1
-        
-    print("\n==========================================")
-    print("CROSS-VALIDATION COMPLETE")
-    print("==========================================")
-    print(f"Average Out-of-Sample Error: {np.mean(out_of_sample_maes) * 100:.3f}%")
-    
-    # 4. Train the final production model on 100% of the dataset
-    print("\nTraining Final Production Model...")
-    final_model = xgb.XGBRegressor(
-        n_estimators=150,
-        learning_rate=0.05,
-        max_depth=3,
-        objective="reg:squarederror"
+
+def purged_walk_forward_splits(
+    n_samples: int, n_splits: int = CV_SPLITS, purge_bars: int = PURGE_BARS
+) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """Expanding-window splits with a purge gap preventing forward-horizon leakage."""
+    fold_size = n_samples // (n_splits + 1)
+    splits: List[Tuple[np.ndarray, np.ndarray]] = []
+    for k in range(1, n_splits + 1):
+        test_start = k * fold_size
+        test_end = (k + 1) * fold_size if k < n_splits else n_samples
+        train_end = max(0, test_start - purge_bars)
+        if train_end == 0 or test_start >= test_end:
+            continue
+        splits.append((np.arange(0, train_end), np.arange(test_start, test_end)))
+    return splits
+
+
+def evaluate_predictions(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
+    ic = spearmanr(y_true, y_pred).statistic
+    hit_rate = float(np.mean(np.sign(y_true) == np.sign(y_pred)))
+    return {
+        "mae": float(mean_absolute_error(y_true, y_pred)),
+        "rmse": float(root_mean_squared_error(y_true, y_pred)),
+        "ic": 0.0 if np.isnan(ic) else float(ic),
+        "hit_rate": hit_rate,
+    }
+
+
+def train_and_validate() -> None:
+    if not DATASET_PATH.exists():
+        raise FileNotFoundError(f"Dataset missing at {DATASET_PATH}. Run options_pipeline.py first.")
+
+    df = pl.read_parquet(DATASET_PATH).sort("timestamp_1m")
+    X_all = df.select(FEATURE_COLS).to_numpy()
+    y_all = df.select(TARGET_COL).to_numpy().ravel()
+
+    # Reserve the final (1 - TRAIN_SPLIT) strictly for untouched OOS backtesting
+    split_idx = int(len(df) * TRAIN_SPLIT)
+    train_end_purged = max(1, split_idx - PURGE_BARS)
+    X_dev, y_dev = X_all[:train_end_purged], y_all[:train_end_purged]
+
+    print(
+        f"Loaded {len(df):,} bars | Dev split: {len(X_dev):,} | "
+        f"Purge gap: {PURGE_BARS} | Holdout OOS: {len(df) - split_idx:,}\n"
     )
-    final_model.fit(X, y)
-    
-    # 5. Save the model in the institutional standard JSON format
-    model_filename = "options_flow_model_v1.json"
-    final_model.save_model(model_filename)
-    print(f"Success. Production engine saved as '{model_filename}'.")
+    print(f"--- Purged {CV_SPLITS}-Fold Walk-Forward CV (Dev Split Only) ---")
+
+    splits = purged_walk_forward_splits(len(X_dev), n_splits=CV_SPLITS, purge_bars=PURGE_BARS)
+    xgb_metrics, ridge_metrics, zero_metrics = [], [], []
+
+    for fold_num, (tr_idx, te_idx) in enumerate(splits, start=1):
+        X_tr, y_tr = X_dev[tr_idx], y_dev[tr_idx]
+        X_te, y_te = X_dev[te_idx], y_dev[te_idx]
+
+        # 1. XGBoost Regressor
+        xgb_model = xgb.XGBRegressor(**XGB_PARAMS)
+        xgb_model.fit(X_tr, y_tr, verbose=False)
+        m_xgb = evaluate_predictions(y_te, xgb_model.predict(X_te))
+        xgb_metrics.append(m_xgb)
+
+        # 2. Regularized Linear Baseline (Ridge)
+        ridge_model = make_pipeline(StandardScaler(), Ridge(alpha=10.0))
+        ridge_model.fit(X_tr, y_tr)
+        m_ridge = evaluate_predictions(y_te, ridge_model.predict(X_te))
+        ridge_metrics.append(m_ridge)
+
+        # 3. Zero-Return Baseline
+        m_zero = evaluate_predictions(y_te, np.zeros_like(y_te))
+        zero_metrics.append(m_zero)
+
+        print(
+            f"Fold {fold_num} | "
+            f"XGB MAE: {m_xgb['mae']*100:.3f}% (IC: {m_xgb['ic']:+.3f}) | "
+            f"Ridge MAE: {m_ridge['mae']*100:.3f}% (IC: {m_ridge['ic']:+.3f}) | "
+            f"Zero MAE: {m_zero['mae']*100:.3f}%"
+        )
+
+    def _avg(lst: List[dict], key: str) -> float:
+        return float(np.mean([m[key] for m in lst]))
+
+    print("\n================ CV SUMMARY ================")
+    print(f"XGBoost | MAE: {_avg(xgb_metrics,'mae')*100:.4f}% | RMSE: {_avg(xgb_metrics,'rmse')*100:.4f}% | Mean IC: {_avg(xgb_metrics,'ic'):+.4f}")
+    print(f"Ridge   | MAE: {_avg(ridge_metrics,'mae')*100:.4f}% | RMSE: {_avg(ridge_metrics,'rmse')*100:.4f}% | Mean IC: {_avg(ridge_metrics,'ic'):+.4f}")
+    print(f"Zero    | MAE: {_avg(zero_metrics,'mae')*100:.4f}% | RMSE: {_avg(zero_metrics,'rmse')*100:.4f}%")
+    print("============================================\n")
+
+    # Save frozen OOS model trained strictly on dev split (used by backtest & replay)
+    oos_model = xgb.XGBRegressor(**XGB_PARAMS)
+    oos_model.fit(X_dev, y_dev, verbose=False)
+    oos_model.save_model(OOS_MODEL_PATH)
+    print(f"Saved leak-free OOS model  -> {OOS_MODEL_PATH}")
+
+    # Feature importance ranking
+    importances = sorted(
+        zip(FEATURE_COLS, oos_model.feature_importances_),
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    print("\nTop Feature Importances (Gain/Weight):")
+    for feat, imp in importances:
+        print(f"  {feat:<24s}: {imp:.4f}")
+
+    # Save full-sample model strictly for future forward live deployment
+    live_model = xgb.XGBRegressor(**XGB_PARAMS)
+    live_model.fit(X_all, y_all, verbose=False)
+    live_model.save_model(LIVE_MODEL_PATH)
+    print(f"\nSaved full live model      -> {LIVE_MODEL_PATH}")
+
 
 if __name__ == "__main__":
-    train_momentum_model()
+    train_and_validate()
