@@ -1,70 +1,58 @@
-# Systematic Alternative Data Trading Pipeline
+# Intraday Equity Microstructure & Beta-Neutral Order Flow Pipeline
 
-This project is an exploration into building a basic quantitative trading pipeline from scratch. It walks through ingesting high-frequency options data, engineering targets that survive real-world execution, training a machine learning model without look-ahead bias, and deploying it to a live brokerage environment.
+An empirical quantitative research pipeline ingesting nanosecond-level **Databento** tick data (`OPRA.PILLAR` and `XNAS.ITCH` TBBO) in **Polars**, evaluating short-horizon alpha across **XGBoost** (`reg:pseudohubererror`) and **Ridge** baselines under leak-free walk-forward validation, and auditing execution feasibility against realized bid-ask spreads.
 
-## The Core Concept
-The underlying hypothesis of this pipeline is that options market microstructure acts as a leading indicator. When unusual volume spikes or put/call ratios shift rapidly, it often signals aggressive positioning just before the underlying equity moves. This project tests whether tracking these high-frequency shifts, paired with strict risk management, can identify short-term momentum setups.
+## Research Evolution & Core Empirical Findings
+
+Rather than curve-fitting a single backtest, this repository documents a three-phase progression—from unsigned options flow to single-stock Level-1 microstructure to a `QQQ`-hedged mega-cap cross-sectional basket—keeping every negative and positive result intact.
+
+### Phase 1: Unsigned Options Flow Ablation (`OPRA.PILLAR` `trades`)
+* **Setup:** 19 trading days across 4 volatility regimes on `MSFT` options paired with 1-minute equity bars.
+* **Finding:** Unsigned options volume/premium features contributed **<10%** (`9.59%` OOS / `10.28%` full) of XGBoost total loss reduction, while equity volatility, VWAP distance, and intraday clock features absorbed `86–88%`.
+* **Data Economics:** Pre-flight Databento pricing showed signed options NBBO (`OPRA.PILLAR` `tcbbo`) costs **`$195.59/GB`** (`35×` higher per MB than `XNAS.ITCH` equity `tbbo` at `$5.59/GB`), and filtering to near-term ATM contracts (`DTE <= 30`, `±10%` spot) discarded `71.6%` of dollar premium while retaining `69.5%` of billable print volume.
+
+### Phase 2: Single-Stock Equity Microstructure (`XNAS.ITCH` `tbbo` — `MSFT`)
+* **Setup:** 12 continuous months (`2025-08-01` → `2026-07-31`, **251 trading days**, **33.93M** raw ticks → **86,527** RTH 1-minute bars; 80/20 split with a 50-day holdout OOS).
+* **15-Minute Directional Verdict:** Single-name directional forecasting on 15-minute trailing-stop returns failed to beat a zero baseline (`XGBoost` 5-fold CV Mean IC `-0.0206`; `Ridge` `-0.0344`, negative in `5/5` folds) due to market-beta dominance and monotonic volatility shifts across folds.
+* **Sub-Minute Midprice Discovery (`911,802` Dev 5-second bars):** Switching from bar-averaged `.mean()` features and last-trade `close` (Roll bid-ask bounce) to end-of-bar `.last()` L1 snapshots and midprice-to-midprice returns exposed strong short-horizon order-book impact obeying a clean $1/\sqrt{k}$ permanent-impact decay law:
+  * `l1_count_imbalance`: **`+0.1391`** IC at `5s` ($t = +132.9$) → **`+0.0399`** at `60s` ($t = +11.0$)
+  * `l1_depth_imbalance`: **`+0.1034`** IC at `5s` ($t = +98.7$) → **`+0.0292`** at `60s` ($t = +8.0$)
+  * `microprice_div_bps`: **`+0.0922`** IC at `5s` ($t = +88.0$) → **`+0.0263`** at `60s` ($t = +7.2$)
+  * `signed_flow_imb_5s`: **`+0.0820`** IC at `5s` ($t = +78.3$) → **`+0.0243`** at `60s` ($t = +6.7$)
+
+### Phase 3: Beta-Neutral Mega-Cap Cross-Sectional Basket (`AAPL`, `AMZN`, `GOOGL`, `META`, `MSFT` vs. `QQQ`)
+* **Setup:** 6 continuous months (`2026-02-03` → `2026-07-31`, **124 trading days**, **214,520** symbol-bars; 99 Dev days / 25 untouched holdout OOS days). Each stock's forward midprice return is hedged using a strictly causal 390-bar rolling OLS beta against `QQQ`, and end-of-bar L1 features are cross-sectionally demeaned at every minute.
+* **Validation:** Expanding-window 5-fold CV grouped strictly by trading date so all 5 stocks on the same timestamp stay together.
+* **OOS Backtest (`2026-06-26` → `2026-07-31`):** Non-overlapping dollar-neutral Long Top-1 / Short Bottom-1 strategy gated on Dev-calibrated predicted spread quantiles (`Top 10%` at `1m`, `Top 20%` at `5m`/`15m`).
+
+| Horizon | Model | 5-Fold Dev CV Mean IC (Pos Folds) | Holdout OOS IC | OOS Midprice Net Ret (Sharpe / MaxDD) | Avg Gross Trade (Mid) | OOS Crossing Live Spread |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`1m`** | **XGBoost** | `+0.0409` (`5/5`) | **`+0.0334`** | **`+2.75%`** (`+5.23` / `-1.87%`) | `+0.20 bps` (`1,382` trades) | `-23.84%` (`-1.97 bps`/tr) |
+| **`1m`** | **Ridge** | `+0.0423` (`5/5`) | **`+0.0269`** | **`+2.79%`** (`+5.88` / `-1.73%`) | `+0.25 bps` (`1,107` trades) | `-16.69%` (`-1.65 bps`/tr) |
+| **`5m`** | **XGBoost** | `+0.0145` (`5/5`) | `+0.0220` | `-0.70%` (`-0.62` / `-5.56%`) | `-0.07 bps` (`870` trades) | `-17.10%` (`-2.15 bps`/tr) |
+| **`5m`** | **Ridge** | `+0.0151` (`5/5`) | `+0.0081` | **`+4.16%`** (`+4.24` / `-2.22%`) | `+0.42 bps` (`980` trades) | `-16.28%` (`-1.81 bps`/tr) |
+| **`15m`** | **XGBoost** | `+0.0081` (`3/5`) | `+0.0129` | `+0.39%` (`+0.45` / `-3.02%`) | `+0.12 bps` (`384` trades) | `-7.88%` (`-2.11 bps`/tr) |
+| **`15m`** | **Ridge** | `+0.0017` (`3/5`) | `+0.0275` | **`+1.91%`** (`+1.80` / `-3.04%`) | `+0.43 bps` (`461` trades) | `-9.43%` (`-2.13 bps`/tr) |
+
+### Key Takeaways
+1. **Market-neutralization unlocks persistent linear alpha:** Removing `QQQ` beta and preserving end-of-bar L1 queue/flow snapshots flipped CV Rank IC from negative (single-stock) to **`+0.0409–0.0423`** across `5/5` folds at `1m`, transferring directly out-of-sample (`+5.23` to `+5.88` midprice Sharpe).
+2. **Simpler linear models beat trees at longer horizons:** At `5m` and `15m`, unsigned volatility and spread features (`eq_realized_vol_15m` + `spread_bps`) absorbed `26.1%` and `39.3%` of XGBoost total gain, whereas Ridge stayed anchored to directional signals and delivered `+4.24` (`5m`) and `+1.80` (`15m`) midprice Sharpe.
+3. **The spread barrier defines live viability:** High-conviction entries selectively fire during wider-spread minutes (`1.90–2.56 bps` realized round-trip spread vs. `+0.25–0.43 bps` gross midprice edge). Aggressive taker execution is structurally unprofitable at `1–15m`; monetizing this alpha requires passive/midpoint execution (`MIDPRICE` / limit-order skew) or lower-turnover hysteresis rebalancing.
 
 ---
 
-## System Architecture
+## Repository Structure
 
 ```text
-Pipeline/
-│
-├── .env.example          # Template for required environment variables (Alpaca/IBKR)
-├── .gitignore            # Excludes sensitive data, parquets, and local checkpoints
-├── requirements.txt      # Core project dependencies
-├── README.md             # Project documentation and thesis
-│
-├── data/                 # Local directory for cached binary/parquet tapes
-├── models/               # Saved production model checkpoints (.json)
-├── archive/              # Legacy scripts and deprecated experimental files
-├── execution_log.csv     # Automated out-of-sample forward-testing ledger
-│
-└── src/                  # Core modules
-    ├── __init__.py           # Package initializer
-    ├── backtest_engine.py    # Historical strategy simulation and performance metrics
-    ├── model_training.py     # TimeSeriesSplit cross-validation and XGBoost optimization
-    ├── options_pipeline.py   # Databento OPRA ingestion and Polars feature engineering
-    └── live_execution.py     # Dual-broker async execution loop (Alpaca Data + IBKR Routing)
-
-```
-
----
-
-## How It Works (And Why It Was Built This Way)
-
-### 1. Data Ingestion & Caching (`options_pipeline.py`)
-
-* **Nanosecond Precision:** To accurately align options flow with 1-minute equity bars, you need exact timestamps. The pipeline uses Databento to pull OPRA binary tick data, providing the nanosecond resolution required for high-frequency analysis.
-* **Beating Memory Bottlenecks:** Options tick data is massive, and standard Pandas DataFrames often choke on it. The script leverages Polars, a DataFrame library built on Rust, to utilize multi-threading and process millions of rows without crashing system memory.
-* **Parquet Caching:** Downloading gigabytes of raw data on every test run is slow and expensive. The script automatically caches initial pulls locally as compressed parquet files to speed up feature engineering iteration.
-
-### 2. Path-Dependent Target Engineering
-
-* **Avoiding Unrealistic Peaks:** A common flaw in backtesting is calculating Maximum Favorable Excursion (MFE), which is the absolute peak price an asset reached after a buy signal. But if the asset dropped 5% before rocketing up 10%, a real trader would have stopped out. Giving a model credit for that unreachable peak creates an inflated evaluation.
-* **Enforcing Reality:** To fix this, the target variable in this pipeline is path-dependent. It simulates a strict 0.5% trailing stop-loss directly on the historical tape. If the price path hits the stop-loss before generating a return, the target records a loss. This forces the model to learn which setups actually survive the execution path.
-
-### 3. Walk-Forward Cross-Validation (`model_training.py`)
-
-* **Preventing Look-Ahead Bias:** Randomly shuffling time-series data for cross-validation ruins the timeline, allowing the model to accidentally learn from future data. The pipeline uses Scikit-learn's TimeSeriesSplit to enforce a chronological expanding window, ensuring the model is only trained on past events to predict unseen future events.
-* **Managing Noise:** Financial data is noisy. We use an XGBoost Regressor for its efficiency with tabular data, but restrict the tree depth (max_depth=3). This acts as a regularizer, preventing the algorithm from memorizing the noise and overfitting the training set.
-
-### 4. Live Execution Bridge (`live_execution.py`)
-
-* **Separation of Concerns:** Moving from a notebook to live execution requires managing API limits and latency. This script splits the workload. Alpaca WebSockets stream high-throughput equity pricing, while the Interactive Brokers Gateway handles order routing and portfolio logic.
-* **Thread Safety:** Blocking WebSockets can crash Python's asyncio event loop. By wrapping the Alpaca stream in a background daemon thread, it isolates the connection, preventing loop collisions and killing zombie processes during a graceful Ctrl+C shutdown.
-* **Bypassing Rate Limits:** IBKR restricts how often you can request account snapshots. Instead of polling, the script uses a low-level socket request (ib.client.reqAccountUpdates) to cache liquidity updates in the background, giving the execution logic access to account balances without halting the event loop.
-* **Dynamic Sizing:** Position sizes scale linearly based on the expected value predicted by the model. When a signal clears the confidence threshold, the script fires a bracket order consisting of a market entry and a GTC trailing stop, then logs the trade to a local CSV file.
-
----
-
-## Strategy Limitations & Risk Profile
-
-* **Market Mechanics:** No model is immune to market realities. This strategy relies on high-frequency signals that decay rapidly, making it sensitive to execution latency, liquidity gaps, and spread widening during macroeconomic news events.
-* **Absolute Returns Versus Risk Parity:** Because the pipeline relies on a tight 0.5% trailing stop to protect capital, it is designed to exit positions frequently. Consequently, absolute returns will likely trail a simple passive buy-and-hold strategy during volatile bull runs. The trade-off is downside protection and capital preservation during choppy or bearish regimes.
-
-```
-
-```
+├── src/
+│   ├── config.py                    # Central paths, monthly date chunks, and model configs
+│   ├── microstructure_pipeline.py   # Chunked monthly XNAS.ITCH TBBO ingestion & 1m aggregation
+│   ├── model_training.py            # Single-stock MSFT purged 5-fold walk-forward CV
+│   ├── backtest_engine.py           # Single-stock MSFT stateful OOS backtest & tearsheet
+│   ├── ic_diagnostics.py            # Dev-only multi-horizon IC & sign-stability audit
+│   ├── subminute_midprice_test.py   # 5s -> 300s midprice alpha decay & spread check
+│   ├── basket_pipeline.py           # 6-ticker TBBO ingestion & causal QQQ residual panel
+│   └── basket_model_backtest.py     # Date-grouped CV & dollar-neutral L/S friction sweep
+├── archive/                         # Legacy Phase 1 OPRA ingestion & IBKR prototype scripts
+├── models/                          # Saved leak-free XGBoost JSON artifacts
+└── outputs/                         # OOS equity, drawdown, and normalized total-gain tearsheets
