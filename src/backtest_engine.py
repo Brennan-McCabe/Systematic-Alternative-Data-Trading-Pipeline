@@ -1,10 +1,9 @@
-"""Stateful non-overlapping out-of-sample backtest engine with true daily Sharpe,
-baseline comparisons (Ridge & Buy-and-Hold), friction sweep, and tear-sheet plots.
-"""
+"""Stateful non-overlapping OOS backtest comparing XGBoost, Ridge, and Intraday RTH Buy & Hold."""
+
+from typing import Dict, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 import polars as pl
 import xgboost as xgb
 from sklearn.linear_model import Ridge
@@ -12,236 +11,224 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from src.config import (
-    BASE_ALLOCATION,
-    CONFIDENCE_THRESHOLD,
     DATASET_PATH,
     EXIT_OFFSET_COL,
     FEATURE_COLS,
-    FRICTION_BPS,
-    FRICTION_SWEEP_BPS,
+    HORIZON_MINUTES,
+    KELLY_FRACTION,
+    MARKET_TZ,
     MAX_ALLOCATION,
+    MIN_EDGE_BUFFER,
     OOS_MODEL_PATH,
     PURGE_BARS,
+    ROUND_TRIP_FRICTION,
     SYMBOL,
     TARGET_COL,
     TEARSHEET_PATH,
     TRAIN_SPLIT,
-    XGB_PARAMS,
 )
 
 
 def simulate_stateful_strategy(
-    trade_dates: np.ndarray,
     preds: np.ndarray,
     realized_ev: np.ndarray,
     exit_offsets: np.ndarray,
-    confidence_threshold: float = CONFIDENCE_THRESHOLD,
-    base_alloc: float = BASE_ALLOCATION,
-    max_alloc: float = MAX_ALLOCATION,
-    friction_bps: float = FRICTION_BPS,
-) -> dict:
-    """Bar-by-bar execution simulator with strict single-position concurrency.
-
-    No overlapping leverage: once a trade triggers at bar i, new entries are locked
-    out until the active position exits at bar (i + exit_offsets[i]). PnL is booked
-    on the exit bar.
-    """
+    realized_vol_15m: np.ndarray,
+) -> Tuple[np.ndarray, Dict[str, float]]:
+    """Run a single-position non-overlapping backtest with friction and capped sizing."""
     n = len(preds)
-    equity = 1.0
-    equity_curve = np.ones(n, dtype=np.float64)
-    trades = []
+    equity = np.ones(n, dtype=np.float64)
+    bar_returns = np.zeros(n, dtype=np.float64)
+    trade_pnls = []
 
-    pending_exit_idx = -1
-    pending_contrib = 0.0
+    next_free_idx = 0
+    entry_threshold = ROUND_TRIP_FRICTION + MIN_EDGE_BUFFER
 
     for i in range(n):
-        # Book PnL when active trade closes
-        if i == pending_exit_idx:
-            equity *= (1.0 + pending_contrib)
-            pending_exit_idx = -1
-            pending_contrib = 0.0
+        if i > 0:
+            equity[i] = equity[i - 1]
 
-        # Enter only if flat
-        if pending_exit_idx == -1 and preds[i] >= confidence_threshold:
-            alloc = min(max_alloc, base_alloc * (preds[i] / confidence_threshold))
-            net_ret = float(realized_ev[i] - friction_bps)
-            contrib = float(alloc * net_ret)
-            exit_idx = min(n - 1, i + int(exit_offsets[i]))
+        if i < next_free_idx:
+            continue
 
-            trades.append({
-                "entry_idx": i,
-                "exit_idx": exit_idx,
-                "trade_date": trade_dates[i],
-                "pred_ev": float(preds[i]),
-                "alloc": float(alloc),
-                "net_ret": net_ret,
-                "contrib": contrib,
-                "hold_bars": int(exit_offsets[i]),
-            })
+        pred = preds[i]
+        if pred > entry_threshold:
+            net_pred_edge = pred - ROUND_TRIP_FRICTION
+            # Scale allocation by quarter-Kelly using 15-min horizon variance, capped at MAX_ALLOCATION
+            horizon_var = max((realized_vol_15m[i] ** 2) * HORIZON_MINUTES, 1e-6)
+            raw_alloc = KELLY_FRACTION * (net_pred_edge / horizon_var)
+            alloc = float(np.clip(raw_alloc, 0.0, MAX_ALLOCATION))
 
-            if exit_idx == i:
-                equity *= (1.0 + contrib)
-            else:
-                pending_exit_idx = exit_idx
-                pending_contrib = contrib
+            net_trade_ret = realized_ev[i] - ROUND_TRIP_FRICTION
+            port_ret = alloc * net_trade_ret
+            trade_pnls.append(net_trade_ret)
 
-        equity_curve[i] = equity
+            exit_step = max(int(exit_offsets[i]), 1)
+            settle_idx = min(i + exit_step, n - 1)
+            bar_returns[settle_idx] += port_ret
+            next_free_idx = i + exit_step
 
-    # Flush any trade still open on the final bar
-    if pending_exit_idx != -1:
-        equity *= (1.0 + pending_contrib)
-        equity_curve[-1] = equity
+        # Apply any trade settling on bar i
+        if bar_returns[i] != 0.0:
+            equity[i] *= 1.0 + bar_returns[i]
 
-    # True daily mark-to-market return series across ALL OOS trading days
-    daily_eq = (
-        pd.DataFrame({"trade_date": trade_dates, "equity": equity_curve})
-        .groupby("trade_date", sort=True)["equity"]
-        .last()
+    running_max = np.maximum.accumulate(equity)
+    drawdown = (equity / running_max) - 1.0
+    total_return = equity[-1] - 1.0
+    max_dd = float(drawdown.min())
+
+    # Annualized Sharpe over 1-minute RTH bars (~252 * 390 = 98,280 bars/yr)
+    ret_std = float(np.std(bar_returns, ddof=1)) if n > 1 else 0.0
+    sharpe = (
+        (float(np.mean(bar_returns)) / ret_std) * np.sqrt(252.0 * 390.0)
+        if ret_std > 0.0
+        else 0.0
     )
-    daily_returns = daily_eq.pct_change().fillna(daily_eq.iloc[0] - 1.0).to_numpy()
 
-    mean_d = float(np.mean(daily_returns))
-    std_d = float(np.std(daily_returns, ddof=1)) if len(daily_returns) > 1 else 0.0
-    sharpe = (mean_d / std_d) * np.sqrt(252.0) if std_d > 0 else 0.0
-
-    rolling_max = np.maximum.accumulate(equity_curve)
-    drawdowns = (equity_curve - rolling_max) / rolling_max
-    max_dd = float(np.min(drawdowns))
-
-    gross_wins = sum(t["contrib"] for t in trades if t["contrib"] > 0)
-    gross_losses = abs(sum(t["contrib"] for t in trades if t["contrib"] < 0))
-    profit_factor = (gross_wins / gross_losses) if gross_losses > 0 else float("inf")
-
-    return {
-        "n_trades": len(trades),
-        "n_days": len(daily_returns),
-        "win_rate": float(np.mean([t["net_ret"] > 0 for t in trades])) if trades else 0.0,
-        "avg_alloc": float(np.mean([t["alloc"] for t in trades])) if trades else 0.0,
-        "avg_hold_bars": float(np.mean([t["hold_bars"] for t in trades])) if trades else 0.0,
-        "net_return": float(equity - 1.0),
-        "max_drawdown": max_dd,
-        "annualized_sharpe": float(sharpe),
-        "profit_factor": float(profit_factor),
-        "equity_curve": equity_curve,
-        "drawdowns": drawdowns,
-        "trades": trades,
+    metrics = {
+        "trades": len(trade_pnls),
+        "win_rate": float(np.mean([p > 0 for p in trade_pnls])) if trade_pnls else 0.0,
+        "avg_trade_bps": float(np.mean(trade_pnls) * 1e4) if trade_pnls else 0.0,
+        "total_return_pct": total_return * 100.0,
+        "max_dd_pct": max_dd * 100.0,
+        "sharpe": sharpe,
     }
+    return equity, metrics
 
 
-def save_tearsheet_plot(
-    timestamps: np.ndarray,
-    xgb_res: dict,
-    ridge_res: dict,
-    bh_curve: np.ndarray,
-    feature_importances: np.ndarray,
-) -> None:
-    fig, axes = plt.subplots(3, 1, figsize=(11, 10), gridspec_kw={"height_ratios": [2.2, 1.0, 1.4]})
-    x_idx = np.arange(len(timestamps))
+def compute_intraday_buy_and_hold(
+    closes: np.ndarray, trade_dates: np.ndarray
+) -> Tuple[np.ndarray, Dict[str, float]]:
+    """Compute RTH-only MSFT equity curve by zeroing out overnight session gaps."""
+    n = len(closes)
+    bh_ret = np.zeros(n, dtype=np.float64)
+    if n > 1:
+        raw_ret = (closes[1:] / closes[:-1]) - 1.0
+        same_day = trade_dates[1:] == trade_dates[:-1]
+        bh_ret[1:] = np.where(same_day, raw_ret, 0.0)
 
-    # 1. Equity Curves
-    axes[0].plot(x_idx, xgb_res["equity_curve"], label="XGBoost (Stateful OOS)", lw=2.0)
-    axes[0].plot(x_idx, ridge_res["equity_curve"], label="Ridge Baseline (Stateful OOS)", lw=1.4, ls="--")
-    axes[0].plot(x_idx, bh_curve, label=f"{SYMBOL} Buy & Hold", lw=1.2, alpha=0.7)
-    axes[0].set_title(
-        f"{SYMBOL} Out-of-Sample Equity Curve ({FRICTION_BPS*10000:.0f} bps RT Friction | Max Alloc {MAX_ALLOCATION*100:.0f}%)"
+    equity = np.cumprod(1.0 + bh_ret)
+    running_max = np.maximum.accumulate(equity)
+    drawdown = (equity / running_max) - 1.0
+    ret_std = float(np.std(bh_ret, ddof=1)) if n > 1 else 0.0
+    sharpe = (
+        (float(np.mean(bh_ret)) / ret_std) * np.sqrt(252.0 * 390.0)
+        if ret_std > 0.0
+        else 0.0
     )
-    axes[0].set_ylabel("Growth of $1")
-    axes[0].legend(loc="best")
-    axes[0].grid(alpha=0.3)
 
-    # 2. Drawdown
-    axes[1].fill_between(x_idx, xgb_res["drawdowns"] * 100.0, 0, color="crimson", alpha=0.35)
-    axes[1].set_ylabel("Drawdown (%)")
-    axes[1].set_xlabel("OOS 1-Minute Bars")
-    axes[1].grid(alpha=0.3)
-
-    # 3. Feature Importances
-    order = np.argsort(feature_importances)
-    axes[2].barh([FEATURE_COLS[i] for i in order], feature_importances[order], color="steelblue")
-    axes[2].set_title("XGBoost Feature Importances (Dev Split)")
-    axes[2].set_xlabel("Importance")
-    axes[2].grid(axis="x", alpha=0.3)
-
-    plt.tight_layout()
-    fig.savefig(TEARSHEET_PATH, dpi=150)
-    plt.close(fig)
-    print(f"Saved OOS tear-sheet figure -> {TEARSHEET_PATH}")
+    metrics = {
+        "total_return_pct": (equity[-1] - 1.0) * 100.0,
+        "max_dd_pct": float(drawdown.min()) * 100.0,
+        "sharpe": sharpe,
+    }
+    return equity, metrics
 
 
-def run_out_of_sample_backtest() -> None:
-    if not DATASET_PATH.exists():
-        raise FileNotFoundError(f"Dataset missing at {DATASET_PATH}. Run options_pipeline.py first.")
+def extract_total_gain_importances(model: xgb.XGBRegressor) -> Tuple[np.ndarray, np.ndarray]:
+    """Return feature names and normalized total_gain importances sorted ascending for barh."""
+    raw_scores = model.get_booster().get_score(importance_type="total_gain")
+    gains = np.array(
+        [raw_scores.get(f"f{i}", raw_scores.get(col, 0.0)) for i, col in enumerate(FEATURE_COLS)],
+        dtype=np.float64,
+    )
+    total = gains.sum()
+    norm_gains = gains / total if total > 0.0 else gains
+    order = np.argsort(norm_gains)
+    return np.array(FEATURE_COLS)[order], norm_gains[order]
 
+
+def main() -> None:
     df = pl.read_parquet(DATASET_PATH).sort("timestamp_1m")
-    split_idx = int(len(df) * TRAIN_SPLIT)
-    train_end_purged = max(1, split_idx - PURGE_BARS)
-
-    train_df = df.slice(0, train_end_purged)
-    test_df = df.slice(split_idx)
-
-    X_train = train_df.select(FEATURE_COLS).to_numpy()
-    y_train = train_df.select(TARGET_COL).to_numpy().ravel()
-    X_test = test_df.select(FEATURE_COLS).to_numpy()
-
-    # Load frozen OOS model if available, otherwise train strictly on purged dev split
-    xgb_model = xgb.XGBRegressor(**XGB_PARAMS)
-    if OOS_MODEL_PATH.exists():
-        xgb_model.load_model(OOS_MODEL_PATH)
-    else:
-        xgb_model.fit(X_train, y_train, verbose=False)
-
-    ridge_model = make_pipeline(StandardScaler(), Ridge(alpha=10.0))
-    ridge_model.fit(X_train, y_train)
-
-    xgb_preds = xgb_model.predict(X_test)
-    ridge_preds = ridge_model.predict(X_test)
-
-    trade_dates = test_df["trade_date"].to_numpy()
-    realized_ev = test_df[TARGET_COL].to_numpy()
-    exit_offsets = test_df[EXIT_OFFSET_COL].to_numpy()
-    closes = test_df["close"].to_numpy()
-    bh_curve = closes / closes[0]
-    bh_return = float(bh_curve[-1] - 1.0)
-
-    xgb_res = simulate_stateful_strategy(trade_dates, xgb_preds, realized_ev, exit_offsets, friction_bps=FRICTION_BPS)
-    ridge_res = simulate_stateful_strategy(trade_dates, ridge_preds, realized_ev, exit_offsets, friction_bps=FRICTION_BPS)
-
-    print("\n" + "=" * 54)
-    print("STATEFUL OUT-OF-SAMPLE TEAR SHEET".center(54))
-    print("=" * 54)
-    print(f"OOS Horizon:          {xgb_res['n_days']} trading days ({len(test_df):,} bars)")
-    print(f"Round-Trip Friction:  {FRICTION_BPS * 10000:.1f} bps | Alloc Cap: {MAX_ALLOCATION * 100:.0f}%")
-    print("-" * 54)
-    print(f"{'Metric':<24s} {'XGBoost':>12s} {'Ridge':>12s}")
-    print("-" * 54)
-    print(f"{'Trades Executed':<24s} {xgb_res['n_trades']:>12d} {ridge_res['n_trades']:>12d}")
-    print(f"{'Win Rate (Net)':<24s} {xgb_res['win_rate']*100:>11.2f}% {ridge_res['win_rate']*100:>11.2f}%")
-    print(f"{'Avg Capital Risked':<24s} {xgb_res['avg_alloc']*100:>11.2f}% {ridge_res['avg_alloc']*100:>11.2f}%")
-    print(f"{'Avg Hold (Minutes)':<24s} {xgb_res['avg_hold_bars']:>12.2f} {ridge_res['avg_hold_bars']:>12.2f}")
-    print(f"{'Net Return':<24s} {xgb_res['net_return']*100:>11.3f}% {ridge_res['net_return']*100:>11.3f}%")
-    print(f"{'Max Drawdown':<24s} {xgb_res['max_drawdown']*100:>11.3f}% {ridge_res['max_drawdown']*100:>11.3f}%")
-    print(f"{'Daily Ann. Sharpe':<24s} {xgb_res['annualized_sharpe']:>12.2f} {ridge_res['annualized_sharpe']:>12.2f}")
-    print(f"{'Profit Factor':<24s} {xgb_res['profit_factor']:>12.2f} {ridge_res['profit_factor']:>12.2f}")
-    print("-" * 54)
-    print(f"{'Buy & Hold Return':<24s} {bh_return*100:>11.3f}%")
-    print("=" * 54)
-
-    print("\n--- Friction Sensitivity Sweep (XGBoost Stateful OOS) ---")
-    for bps in FRICTION_SWEEP_BPS:
-        r = simulate_stateful_strategy(trade_dates, xgb_preds, realized_ev, exit_offsets, friction_bps=bps)
-        print(
-            f"  {bps*10000:4.1f} bps | Net Ret: {r['net_return']*100:+7.3f}% | "
-            f"Win Rate: {r['win_rate']*100:5.2f}% | Daily Sharpe: {r['annualized_sharpe']:+6.2f}"
+    if "trade_date" not in df.columns:
+        df = df.with_columns(
+            pl.col("timestamp_1m").dt.convert_time_zone(MARKET_TZ).dt.date().alias("trade_date")
         )
 
-    save_tearsheet_plot(
-        timestamps=test_df["timestamp_1m"].to_numpy(),
-        xgb_res=xgb_res,
-        ridge_res=ridge_res,
-        bh_curve=bh_curve,
-        feature_importances=xgb_model.feature_importances_,
+    split_idx = int(len(df) * TRAIN_SPLIT)
+    dev_df = df.slice(0, max(split_idx - PURGE_BARS, 1))
+    oos_df = df.slice(split_idx)
+
+    X_dev = dev_df.select(FEATURE_COLS).to_numpy()
+    y_dev = dev_df[TARGET_COL].to_numpy()
+    X_oos = oos_df.select(FEATURE_COLS).to_numpy()
+    y_oos = oos_df[TARGET_COL].to_numpy()
+
+    # Load leak-free OOS XGBoost model
+    xgb_model = xgb.XGBRegressor()
+    xgb_model.load_model(OOS_MODEL_PATH)
+    xgb_preds = xgb_model.predict(X_oos)
+
+    # Fit Ridge baseline on purged Dev split only
+    ridge_model = make_pipeline(StandardScaler(), Ridge(alpha=100.0))
+    ridge_model.fit(X_dev, y_dev)
+    ridge_preds = ridge_model.predict(X_oos)
+
+    exit_offsets = oos_df[EXIT_OFFSET_COL].to_numpy()
+    vol_15m = oos_df["eq_realized_vol_15m"].to_numpy()
+    closes = oos_df["close"].to_numpy()
+    trade_dates = oos_df["trade_date"].to_numpy()
+
+    xgb_eq, xgb_metrics = simulate_stateful_strategy(xgb_preds, y_oos, exit_offsets, vol_15m)
+    ridge_eq, ridge_metrics = simulate_stateful_strategy(ridge_preds, y_oos, exit_offsets, vol_15m)
+    bh_eq, bh_metrics = compute_intraday_buy_and_hold(closes, trade_dates)
+
+    # Console summary
+    print("\n=== OUT-OF-SAMPLE BACKTEST SUMMARY (RTH ONLY) ===")
+    print(f"OOS Bars: {len(oos_df):,} | Friction: {ROUND_TRIP_FRICTION * 1e4:.1f} bps RT | Max Alloc: {MAX_ALLOCATION * 100:.0f}%")
+    print(
+        f"XGBoost  | Trades: {xgb_metrics['trades']:4d} | Win Rate: {xgb_metrics['win_rate']*100:5.1f}% | "
+        f"Avg Trade: {xgb_metrics['avg_trade_bps']:+6.2f} bps | Ret: {xgb_metrics['total_return_pct']:+6.3f}% | "
+        f"MaxDD: {xgb_metrics['max_dd_pct']:6.3f}% | Sharpe: {xgb_metrics['sharpe']:+5.2f}"
     )
+    print(
+        f"Ridge    | Trades: {ridge_metrics['trades']:4d} | Win Rate: {ridge_metrics['win_rate']*100:5.1f}% | "
+        f"Avg Trade: {ridge_metrics['avg_trade_bps']:+6.2f} bps | Ret: {ridge_metrics['total_return_pct']:+6.3f}% | "
+        f"MaxDD: {ridge_metrics['max_dd_pct']:6.3f}% | Sharpe: {ridge_metrics['sharpe']:+5.2f}"
+    )
+    print(
+        f"RTH B&H  | Ret: {bh_metrics['total_return_pct']:+6.3f}% | "
+        f"MaxDD: {bh_metrics['max_dd_pct']:6.3f}% | Sharpe: {bh_metrics['sharpe']:+5.2f}"
+    )
+
+    # Plot tear sheet
+    xgb_dd_pct = ((xgb_eq / np.maximum.accumulate(xgb_eq)) - 1.0) * 100.0
+    feat_names, feat_gains = extract_total_gain_importances(xgb_model)
+
+    fig, axes = plt.subplots(
+        3, 1, figsize=(11, 10), gridspec_kw={"height_ratios": [2.2, 1.0, 1.4]}
+    )
+
+    # Panel 1: Equity curves
+    axes[0].plot(xgb_eq, label="XGBoost (Stateful OOS)", linewidth=2.0)
+    axes[0].plot(ridge_eq, label="Ridge Baseline (Stateful OOS)", linestyle="--", linewidth=1.6)
+    axes[0].plot(bh_eq, label=f"{SYMBOL} Intraday Buy & Hold (RTH Only)", alpha=0.75, linewidth=1.2)
+    axes[0].set_title(
+        f"{SYMBOL} Out-of-Sample Equity Curve ({ROUND_TRIP_FRICTION * 1e4:.0f} bps RT Friction | "
+        f"Max Alloc {MAX_ALLOCATION * 100:.0f}%)"
+    )
+    axes[0].set_ylabel("Growth of $1")
+    axes[0].grid(True, alpha=0.3)
+    axes[0].legend()
+
+    # Panel 2: Strategy drawdown
+    axes[1].fill_between(range(len(xgb_dd_pct)), xgb_dd_pct, 0.0, color="crimson", alpha=0.35)
+    axes[1].plot(xgb_dd_pct, color="crimson", linewidth=0.9)
+    axes[1].set_ylabel("Drawdown (%)")
+    axes[1].set_xlabel("OOS 1-Minute Bars")
+    axes[1].grid(True, alpha=0.3)
+
+    # Panel 3: Total Gain feature importances
+    axes[2].barh(feat_names, feat_gains, color="steelblue")
+    axes[2].set_title("XGBoost Feature Importances — Normalized Total Gain (Dev Split)")
+    axes[2].set_xlabel("Share of Total Loss Reduction")
+    axes[2].grid(True, axis="x", alpha=0.3)
+
+    plt.tight_layout()
+    plt.savefig(TEARSHEET_PATH, dpi=150)
+    plt.close(fig)
+    print(f"\nSaved tear sheet -> {TEARSHEET_PATH}")
 
 
 if __name__ == "__main__":
-    run_out_of_sample_backtest()
+    main()
