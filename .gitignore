@@ -1,5 +1,41 @@
+# --- Secrets & Environment ---
 .env
+.env.*
+!.env.example
+
+# --- Market Data & Local Caches (Databento / Polars) ---
+data/
+*.dbn
+*.dbn.zst
+*.zst.part
+*.part
 *.parquet
-models/*.json
+*.feather
+*.csv
+*.h5
+
+# --- Python Bytecode, Environments & Tooling ---
 __pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# --- Logs & Runtime Artifacts ---
+logs/
+*.log
+
+# --- Editor & OS Files (Windows / VS Code) ---
 .vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
